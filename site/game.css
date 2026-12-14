@@ -1,0 +1,29 @@
+.online #turnLabel,.online #economy{max-width:min(53vw,360px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.online #economy:has(.coin){display:flex}
+#versus{display:grid;gap:12px;overflow-wrap:anywhere}
+#resign,#confirmResign{background:#973e4c;color:white}
+#end:disabled{cursor:default}
+#toast{font-size:14px}
+#shop{overscroll-behavior-x:contain}
+#bottom{bottom:max(8px,env(safe-area-inset-bottom))}
+.audioControl{grid-template-columns:64px minmax(35px,1fr) 42px 64px}
+@media(max-width:480px){
+ .headerActions{gap:4px}
+ .headerActions button{padding:9px 7px;min-height:39px}
+ #bottom{width:calc(100vw - 12px);max-width:100%;justify-content:space-between}
+ #tools button{min-width:39px;min-height:39px}
+ #menu{max-height:92vh;max-height:92dvh}
+ .online .status{min-width:0;max-width:calc(100vw - 160px)}
+ .online #economy,.online #turnLabel{max-width:calc(100vw - 180px)}
+ .online #economy{font-size:15px}
+ .audioControl{gap:5px;grid-template-columns:60px minmax(32px,1fr) 36px 51px}
+ .audioControl label{font-size:12px}
+ .audioControl button{padding:7px 4px}
+}
+@media(max-height:460px){
+ #tools{top:78px;gap:4px}
+ #tools button{padding:6px 12px;min-height:33px}
+ header{top:6px}
+ #bottom{bottom:4px}
+ .status{gap:2px;padding:6px 10px}
+}
