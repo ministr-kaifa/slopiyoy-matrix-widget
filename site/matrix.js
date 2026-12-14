@@ -1,6 +1,5 @@
 export const BASE = 'https://zverevo.bazagon.link';
 export const EVENT = 'link.bazagon.slopiyoy.v1';
-const ENC = 'm.room.encryption';
 const api = BASE + '/_matrix/client/v3';
 const encode = encodeURIComponent;
 const nap = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -29,13 +28,12 @@ export class Matrix {
     this.room = '/rooms/' + encode(context.room);
     this.filter = JSON.stringify({
       presence:{types:[]}, account_data:{types:[]},
-      room:{rooms:[context.room], state:{types:[ENC]}, ephemeral:{types:[]}, account_data:{types:[]},
-        timeline:{types:[EVENT, ENC], limit:100}}
+      room:{rooms:[context.room], state:{types:[]}, ephemeral:{types:[]}, account_data:{types:[]},
+        timeline:{types:[EVENT], limit:100}}
     });
     this.abort = new AbortController();
     this.seen = new Set();
     this.transactions = new Map();
-    this.locked = false;
   }
 
   close() {
@@ -43,7 +41,7 @@ export class Matrix {
     this.abort.abort();
   }
 
-  async request(path, {body, notFound = false, timeout = 20000} = {}) {
+  async request(path, {body, timeout = 20000} = {}) {
     if (this.abort.signal.aborted) throw Error('Сеанс завершён.');
     const controller = new AbortController();
     const stop = () => controller.abort();
@@ -63,7 +61,6 @@ export class Matrix {
       }
       const data = await response.json().catch(() => null);
       if (this.abort.signal.aborted) throw Error('Сеанс завершён.');
-      if (notFound && response.status === 404 && data?.errcode === 'M_NOT_FOUND') return null;
       if (response.status === 403) throw Error('Недостаточно прав в этой комнате.');
       if (response.status === 429) throw Error('Сервер просит подождать. Повторите позже.');
       if (!response.ok || !data || typeof data !== 'object') throw Error('Ошибка Matrix: ' + response.status);
@@ -77,16 +74,6 @@ export class Matrix {
     }
   }
 
-  block() {
-    this.locked = true;
-    this.hooks.encrypted();
-    throw Error('Комната зашифрована. Сетевые партии отключены.');
-  }
-
-  async checkEncryption() {
-    if (this.locked || await this.request(this.room + '/state/' + ENC + '/', {notFound:true}) !== null) this.block();
-  }
-
   async start() {
     const who = await this.request('/account/whoami');
     if (typeof who.user_id !== 'string' || !who.user_id.startsWith('@') ||
@@ -98,7 +85,6 @@ export class Matrix {
       localStorage.setItem(this.context.key, this.#access);
     } catch { this.hooks.noStorage(); }
     this.hooks.authenticated(this.me);
-    await this.checkEncryption();
     await this.sync();
     this.loop();
   }
@@ -131,7 +117,6 @@ export class Matrix {
     const joined = data.rooms?.join?.[id];
     const timeline = joined?.timeline;
     const fresh = timeline?.events || [];
-    if ((joined?.state?.events || []).some(e => e.type === ENC) || fresh.some(e => e.type === ENC)) this.block();
     const previous = !this.since || timeline?.limited ? await this.backlog(timeline?.prev_batch || data.next_batch) : [];
     const events = [];
     for (const e of [...previous, ...fresh]) {
@@ -147,14 +132,14 @@ export class Matrix {
 
   async loop() {
     let delay = 1000;
-    while (!this.abort.signal.aborted && !this.locked) {
+    while (!this.abort.signal.aborted) {
       try {
         const previous = this.since;
         await this.sync();
         delay = 1000;
         if (previous === this.since) await nap(350);
       } catch {
-        if (this.abort.signal.aborted || this.locked) return;
+        if (this.abort.signal.aborted) return;
         this.hooks.offline();
         await nap(delay);
         delay = Math.min(delay * 2, 15000);
@@ -166,8 +151,7 @@ export class Matrix {
     if (!this.since) throw Error('Подождите, идёт синхронизация.');
     const body = JSON.stringify(content);
     if (new TextEncoder().encode(body).length > 55000) throw Error('Слишком много действий за один ход.');
-    // Encryption can be enabled in the room at any point in a match.
-    await this.checkEncryption();
+    // Only the custom Slopiyoy event is sent in plaintext, not chat messages.
     const txn = this.transactions.get(body) || unique();
     this.transactions.set(body, txn);
     const data = await this.request(this.room + '/send/' + EVENT + '/' + txn, {body});

@@ -188,11 +188,6 @@ async function login(secret) {
       $('login').hidden = true;
       $('leave').hidden = false;
     },
-    encrypted:() => {
-      if (active) closeGame();
-      $('lobby').hidden = true;
-      announce('В этой комнате включено шифрование. Доступна игра на одном устройстве.');
-    },
     noStorage:() => { noStorage = true; },
     received:receive,
     offline:() => { recovering = true; announce('Нет связи. Переподключение…', true); }
@@ -204,7 +199,7 @@ async function login(secret) {
     announce(noStorage ? 'Браузер блокирует сохранение токена.' : '', noStorage);
     render();
   } catch (e) {
-    if (current !== client || current.locked) return;
+    if (current !== client) return;
     current.close();
     client = null;
     $('login').hidden = false;
