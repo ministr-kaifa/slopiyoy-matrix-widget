@@ -131,7 +131,7 @@ function enterMatch(match, me, handlers) {
   $('stayMatch').onclick = () => $('forfeit').close();
   $('confirmResign').onclick = async () => {
     $('confirmResign').disabled = true;
-    try { await handlers.send({action:'resign', game:match.id}); }
+    try { await handlers.send({action:'resign', game:match.id, prev:online.head}); }
     catch (e) { $('forfeit').close(); $('matchMenu').close(); toast(e.message); }
     finally { $('confirmResign').disabled = false; }
   };

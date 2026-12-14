@@ -1,8 +1,6 @@
 export const BASE = 'https://zverevo.bazagon.link';
 export const EVENT = 'link.bazagon.slopiyoy.v1';
-const api = BASE + '/_matrix/client/v3';
-const encode = encodeURIComponent;
-const nap = ms => new Promise(resolve => setTimeout(resolve, ms));
+export const ageLimit = 48 * 60 * 60 * 1000;
 export const unique = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
 
 export function parameters() {
@@ -16,146 +14,171 @@ export function parameters() {
   const user = read('userId') || read('user_id');
   if (room && !/^![^/\s?#]{1,255}$/.test(room)) throw Error('Element не передал корректный ID комнаты.');
   if (user && !/^@[^:\s/]+:[^\s/?#]+$/.test(user)) throw Error('Element не передал корректный ID пользователя.');
-  return {room, user, key:'slopiyoy.token.v1:' + JSON.stringify([BASE, user || room])};
+  return {room, user};
 }
 
+export const invitation = c => typeof c.seed === 'string' && /^[a-f0-9]{32}$/.test(c.seed) &&
+  ['small','medium','big'].includes(c.size) && ['slay','generic'].includes(c.rules);
+const isId = value => typeof value === 'string' && value.startsWith('$') && value.length < 1024;
+
 export class Matrix {
-  #access;
-  constructor(context, token, hooks) {
+  constructor(context, hooks) {
     this.context = context;
-    this.#access = token;
     this.hooks = hooks;
-    this.room = '/rooms/' + encode(context.room);
-    this.filter = JSON.stringify({
-      presence:{types:[]}, account_data:{types:[]},
-      room:{rooms:[context.room], state:{types:[]}, ephemeral:{types:[]}, account_data:{types:[]},
-        timeline:{types:[EVENT], limit:100}}
-    });
-    this.abort = new AbortController();
     this.seen = new Set();
+    this.waiting = new Map();
+    this.queued = new Set();
     this.transactions = new Map();
+    this.initial = [];
+    this.work = Promise.resolve();
+    this.searches = new Map();
+    this.answers = new Set();
+    this.missingKeys = false;
   }
 
   close() {
-    this.#access = '';
-    this.abort.abort();
-  }
-
-  async request(path, {body, timeout = 20000} = {}) {
-    if (this.abort.signal.aborted) throw Error('Сеанс завершён.');
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    this.abort.signal.addEventListener('abort', stop, {once:true});
-    const timer = setTimeout(stop, timeout);
-    try {
-      const response = await fetch(api + path, {
-        method: body ? 'PUT' : 'GET',
-        headers: {Authorization:'Bearer ' + this.#access, ...(body ? {'Content-Type':'application/json'} : {})},
-        body, credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer',
-        signal:controller.signal
-      });
-      if (this.abort.signal.aborted) throw Error('Сеанс завершён.');
-      if (response.status === 401) {
-        this.hooks.invalid();
-        throw Error('Токен недействителен. Войдите снова.');
-      }
-      const data = await response.json().catch(() => null);
-      if (this.abort.signal.aborted) throw Error('Сеанс завершён.');
-      if (response.status === 403) throw Error('Недостаточно прав в этой комнате.');
-      if (response.status === 429) throw Error('Сервер просит подождать. Повторите позже.');
-      if (!response.ok || !data || typeof data !== 'object') throw Error('Ошибка Matrix: ' + response.status);
-      return data;
-    } catch (e) {
-      if (e instanceof TypeError || e.name === 'AbortError') throw Error('Нет связи с Matrix. Повторите попытку.');
-      throw e;
-    } finally {
-      clearTimeout(timer);
-      this.abort.signal.removeEventListener('abort', stop);
-    }
+    this.closed = true;
+    this.session?.close();
+    this.session = null;
   }
 
   async start() {
-    const who = await this.request('/account/whoami');
-    if (typeof who.user_id !== 'string' || !who.user_id.startsWith('@') ||
-        (this.context.user && this.context.user !== who.user_id)) throw Error('Токен другого аккаунта.');
-    this.me = who.user_id;
-    const membership = await this.request(this.room + '/state/m.room.member/' + encode(this.me));
-    if (membership.membership !== 'join') throw Error('Сначала войдите в эту комнату.');
-    try {
-      localStorage.setItem(this.context.key, this.#access);
-    } catch { this.hooks.noStorage(); }
-    this.hooks.authenticated(this.me);
-    await this.sync();
-    this.loop();
+    // Solo play must not require loading the SDK, storage or a network session.
+    const {openMatrixSession} = await import('./matrix/session.js');
+    if (this.closed) return;
+    const {room, user} = this.context;
+    const session = await openMatrixSession({
+      baseUrl:BASE, roomId:room, userId:user, types:[EVENT],
+      onEvent:event => {
+        if (this.closed) return;
+        if (this.initial) this.initial.push(event);
+        else return this.enqueue([event], true);
+      },
+      onLogout:error => { if (!this.closed) this.hooks.invalid(error); }
+    });
+    if (this.closed) { session.close(); return; }
+    this.session = session;
+    if (session.roomId !== room || !session.userId?.startsWith('@') || (user && session.userId !== user))
+      throw Error('Неверная комната или аккаунт Matrix.');
+    if (typeof session.encrypted !== 'boolean') throw Error('Не удалось проверить шифрование комнаты.');
+    // A token pasted into an older widget belongs to Element. Never reuse it
+    // for crypto and never revoke that device when signing out of a widget.
+    try { localStorage.removeItem('slopiyoy.token.v1:' + JSON.stringify([BASE, user || room])); } catch {}
+    this.hooks.authenticated(session.userId);
+    await this.history();
+    if (this.closed) return;
+    const pending = this.initial;
+    this.initial = null;
+    await this.enqueue(pending);
   }
 
-  async backlog(from) {
+  async history() {
     const pages = [];
-    const used = new Set();
-    while (from && !used.has(from)) {
-      used.add(from);
-      const query = new URLSearchParams({dir:'b', from, limit:'100', filter:JSON.stringify({types:[EVENT]})});
-      const result = await this.request(this.room + '/messages?' + query);
-      const events = result.chunk || [];
-      pages.push(...events);
-      if (events.some(e => this.seen.has(e.event_id))) break;
-      from = result.end;
+    let from = this.older;
+    const visited = new Set();
+    // In encrypted rooms unrelated chat and game events have the same wire
+    // type. Page only through the lobby window, with explicit older history.
+    while (!this.closed && visited.size < 10 && !visited.has(from)) {
+      visited.add(from);
+      const {chunk, end, oldestTs, undecrypted} = await this.session.history({from, limit:100});
+      if (this.closed) return;
+      if (!Array.isArray(chunk)) throw Error('Не удалось загрузить партии.');
+      this.missingKeys ||= !!undecrypted;
+      pages.push(...chunk);
+      from = end && !visited.has(end) ? end : undefined;
+      if (!from || (oldestTs && oldestTs < Date.now() - ageLimit)) break;
     }
-    return pages.reverse();
+    if (this.closed) return;
+    this.older = from;
+    await this.enqueue(pages.reverse());
   }
 
-  async sync() {
-    const query = new URLSearchParams({filter:this.filter, timeout:this.since ? '25000' : '0', set_presence:'offline'});
-    if (this.since) query.set('since', this.since);
-    const data = await this.request('/sync?' + query, {timeout:42000});
-    if (typeof data.next_batch !== 'string' || !data.next_batch) throw Error('Matrix не вернул позицию синхронизации.');
-    const id = this.context.room;
-    if (data.rooms?.leave?.[id]) {
-      this.hooks.invalid('Вы больше не в этой комнате.');
-      return;
-    }
-    const joined = data.rooms?.join?.[id];
-    const timeline = joined?.timeline;
-    const fresh = timeline?.events || [];
-    const previous = !this.since || timeline?.limited ? await this.backlog(timeline?.prev_batch || data.next_batch) : [];
+  enqueue(events, live = false) {
+    const next = this.work.then(() => this.receive(events, live));
+    this.work = next.catch(() => {});
+    return next;
+  }
+
+  async confirmOffer(e) {
+    const {game, query} = e.content;
+    const asked = this.searches.get(query);
+    if (!asked || !invitation(e.content) || !isId(game) || this.seen.has(game) ||
+        e.origin_server_ts < asked || e.origin_server_ts - asked > 120000) return null;
+    // A reply is not a new game and cannot replace an existing one. Verify
+    // the original encrypted event's sender and timestamp with the server.
+    const key = JSON.stringify([query,e.sender]);
+    if (this.answers.has(key) || this.answers.size >= 64) return null;
+    this.answers.add(key);
+    try {
+      const original = await this.session.eventInfo(game);
+      if (original.event_id !== game || original.sender !== e.sender ||
+          !Number.isSafeInteger(original.origin_server_ts) || original.origin_server_ts > e.origin_server_ts ||
+          e.origin_server_ts - original.origin_server_ts > ageLimit) return null;
+      return original;
+    } catch { return null; }
+  }
+
+  async receive(input, live = false) {
+    if (this.closed) return;
     const events = [];
-    for (const e of [...previous, ...fresh]) {
-      if (e.type !== EVENT || typeof e.event_id !== 'string' || !e.event_id.startsWith('$') ||
-          typeof e.sender !== 'string' || !e.sender.startsWith('@') ||
-          (e.room_id && e.room_id !== id) || this.seen.has(e.event_id)) continue;
+    // Delayed Megolm keys can reveal a join before its create event, or a
+    // later turn before its predecessor. Release these in dependency order.
+    const queue = [...input];
+    for (const e of queue) {
+      if (e?.type !== EVENT || !isId(e.event_id) || typeof e.sender !== 'string' || !e.sender.startsWith('@') ||
+          (e.room_id && e.room_id !== this.context.room) || !Number.isSafeInteger(e.origin_server_ts) ||
+          this.seen.has(e.event_id) || this.queued.has(e.event_id)) continue;
+      const c = e.content;
+      if (!c || !['create','cancel','join','turn','resign','find','offer'].includes(c.action)) continue;
+      if (c.action === 'find' && this.session?.encrypted) {
+        if (e.sender === this.session.userId) this.searches.set(e.event_id, e.origin_server_ts);
+        else if (live && Math.abs(Date.now() - e.origin_server_ts) < 120000) this.hooks.search?.(e.event_id);
+      }
+      const offer = c.action === 'offer';
+      if (offer && (!this.session?.encrypted || !isId(c.query))) continue;
+      if (c.action !== 'create' && c.action !== 'find') {
+        if (!isId(c.game) || (c.action === 'turn' && !isId(c.prev))) continue;
+        const needs = offer ? (this.seen.has(c.query) ? null : c.query) :
+          !this.seen.has(c.game) ? c.game :
+          ((c.action === 'turn' || c.action === 'resign') && isId(c.prev) && !this.seen.has(c.prev)) ? c.prev : null;
+        if (needs) {
+          if (needs === e.event_id || this.queued.size >= 4096) continue;
+          if (!this.waiting.has(needs)) this.waiting.set(needs, []);
+          this.waiting.get(needs).push(e);
+          this.queued.add(e.event_id);
+          continue;
+        }
+      }
+      const original = offer ? await this.confirmOffer(e) : null;
+      if (this.closed) return;
       this.seen.add(e.event_id);
-      events.push(e);
+      if (offer && !original) continue;
+      const anchor = original?.event_id || e.event_id;
+      this.seen.add(anchor);
+      if (c.action !== 'find') events.push(offer ? {...e, original} : e);
+      const ready = this.waiting.get(anchor);
+      if (ready) {
+        this.waiting.delete(anchor);
+        for (const child of ready) {
+          this.queued.delete(child.event_id);
+          queue.push(child);
+        }
+      }
     }
-    this.since = data.next_batch;
     this.hooks.received(events);
   }
 
-  async loop() {
-    let delay = 1000;
-    while (!this.abort.signal.aborted) {
-      try {
-        const previous = this.since;
-        await this.sync();
-        delay = 1000;
-        if (previous === this.since) await nap(350);
-      } catch {
-        if (this.abort.signal.aborted) return;
-        this.hooks.offline();
-        await nap(delay);
-        delay = Math.min(delay * 2, 15000);
-      }
-    }
-  }
-
   async send(content) {
-    if (!this.since) throw Error('Подождите, идёт синхронизация.');
+    if (this.closed || !this.session || this.initial) throw Error('Сеанс Matrix ещё не готов.');
     const body = JSON.stringify(content);
-    if (new TextEncoder().encode(body).length > 55000) throw Error('Слишком много действий за один ход.');
-    // Only the custom Slopiyoy event is sent in plaintext, not chat messages.
+    const limit = this.session.encrypted ? 33000 : 55000;
+    if (new TextEncoder().encode(body).length > limit) throw Error('Слишком много действий за один ход.');
     const txn = this.transactions.get(body) || unique();
     this.transactions.set(body, txn);
-    const data = await this.request(this.room + '/send/' + EVENT + '/' + txn, {body});
-    if (!data.event_id?.startsWith('$')) throw Error('Нет подтверждения от Matrix.');
+    // The shared session checks the room before sending and owns encryption.
+    // A crypto or network error must never retry as a plaintext room event.
+    const data = await this.session.send(EVENT, content, txn);
+    if (!isId(data?.event_id)) throw Error('Нет подтверждения от Matrix.');
     this.transactions.delete(body);
     return data.event_id;
   }

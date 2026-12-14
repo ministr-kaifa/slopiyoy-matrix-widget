@@ -1,10 +1,9 @@
-import {Matrix, parameters, unique} from './matrix.js';
+import {Matrix, parameters, unique, ageLimit, invitation} from './matrix.js';
 
 const $ = id => document.getElementById(id);
 const names = {small:'Малая', medium:'Средняя', big:'Большая'};
 const games = new Map(), pending = new Set(), completed = new Set();
-const ageLimit = 48 * 60 * 60 * 1000;
-let client, context, me, active, iframe, waiting, recovering = false, noStorage = false;
+let client, context, me, active, iframe, waiting;
 const status = $('status');
 const statusParent = status.parentNode;
 function announce(text, error = false) {
@@ -51,13 +50,12 @@ function mount(id) {
 function accept(e) {
   const c = e.content;
   if (!c || typeof c !== 'object') return;
-  if (c.action === 'create') {
-    if (typeof c.seed !== 'string' || !/^[a-f0-9]{32}$/.test(c.seed) ||
-        !['small','medium','big'].includes(c.size) || !['slay','generic'].includes(c.rules) ||
-        !Number.isSafeInteger(e.origin_server_ts)) return;
-    games.set(e.event_id, {id:e.event_id, players:[e.sender], time:e.origin_server_ts,
+  if (c.action === 'create' || c.action === 'offer') {
+    const source = c.action === 'offer' ? e.original : e;
+    if (!source || !invitation(c) || games.has(source.event_id)) return;
+    games.set(source.event_id, {id:source.event_id, players:[source.sender], time:source.origin_server_ts,
       seed:c.seed, size:c.size, rules:c.rules, turns:[]});
-    if (e.sender === me && waiting === c.seed) waiting = e.event_id;
+    if (source.sender === me && waiting === c.seed) waiting = source.event_id;
     return;
   }
   const game = games.get(c.game);
@@ -82,10 +80,8 @@ function accept(e) {
 }
 
 function receive(events) {
-  if (recovering) {
-    recovering = false;
-    announce(noStorage ? 'Браузер блокирует сохранение токена.' : '', noStorage);
-  }
+  $('older').hidden = !client?.older;
+  $('find').hidden = !client?.missingKeys || !client?.session?.encrypted;
   if (!events.length) return;
   for (const event of events) accept(event);
   const match = games.get(waiting);
@@ -113,7 +109,7 @@ function render() {
   const rows = $('rows');
   rows.replaceChildren();
   let mine = false;
-  for (const game of Array.from(games.values()).reverse()) {
+  for (const game of Array.from(games.values()).sort((a,b) => b.time - a.time)) {
     const participant = game.players.includes(me);
     if (game.cancelled || game.resigned || completed.has(game.id) ||
         (game.join ? !participant : Date.now() - game.time > ageLimit)) continue;
@@ -161,56 +157,99 @@ async function act(game, action) {
   }
 }
 
+// A new Matrix device cannot decrypt invitations sent before it had keys.
+// Ask only if history actually contains undecryptable events. The creator
+// can re-advertise their own open lobby, never previous turns or chat.
+async function findGames(current, auto = false) {
+  if (!current?.session?.encrypted || !current.missingKeys || current !== client) return;
+  const now = Date.now();
+  if (auto && (games.size || current.searches.size)) return;
+  if (now - (current.lastSearch || 0) < 15000) return;
+  current.lastSearch = now;
+  const find = $('find');
+  find.disabled = true;
+  try { await current.send({action:'find'}); }
+  catch (e) { if (!auto && current === client) announce(e.message, true); }
+  finally {
+    setTimeout(() => { if (client === current) find.disabled = false; }, 15000);
+  }
+}
+
+function answerSearch(current, query) {
+  if (current !== client || !current.session?.encrypted) return;
+  const now = Date.now();
+  const game = Array.from(games.values()).find(g => g.players[0] === me && !g.join && !g.cancelled &&
+    !g.resigned && !pending.has(g.id) && now - g.time < ageLimit);
+  if (!game || now - (current.lastOffer || 0) < 5000) return;
+  current.lastOffer = now;
+  const {id, seed, size, rules} = game;
+  current.send({action:'offer', query, game:id, seed, size, rules}).catch(() => {});
+}
+
 function reset(message = '') {
-  client?.close();
-  client = null; me = null; waiting = null; recovering = false; noStorage = false;
+  const prior = client;
+  client = null; me = null; waiting = null;
+  prior?.close();
   games.clear(); completed.clear(); pending.clear();
   if (iframe && active) closeGame();
-  try { localStorage.removeItem(context.key); } catch {}
-  $('token').value = '';
-  $('connect').disabled = false;
+  $('signout').close();
+  $('account').textContent = '';
+  $('connect').disabled = $('find').disabled = false;
   $('login').hidden = false;
-  $('lobby').hidden = $('leave').hidden = true;
+  $('lobby').hidden = $('actions').hidden = true;
   announce(message, !!message);
 }
 
-async function login(secret) {
-  if (!secret || !context?.room) return;
-  client?.close();
-  $('token').value = '';
+async function login() {
+  if (client || !context?.room) return;
   $('connect').disabled = true;
   announce('Подключение…');
-  const current = client = new Matrix(context, secret, {
-    invalid:message => reset(message || 'Токен недействителен. Войдите снова.'),
+  const current = client = new Matrix(context, {
+    invalid:error => { if (client === current) reset(error?.message); },
+    search:query => answerSearch(current, query),
     authenticated:account => {
       me = account;
       $('account').textContent = account;
       $('login').hidden = true;
-      $('leave').hidden = false;
+      $('actions').hidden = false;
+      announce('Загрузка партий…');
     },
-    noStorage:() => { noStorage = true; },
-    received:receive,
-    offline:() => { recovering = true; announce('Нет связи. Переподключение…', true); }
+    received:receive
   });
   try {
     await current.start();
     if (current !== client) return;
     $('lobby').hidden = false;
-    announce(noStorage ? 'Браузер блокирует сохранение токена.' : '', noStorage);
+    announce('');
     render();
+    void findGames(current, true);
   } catch (e) {
     if (current !== client) return;
-    current.close();
-    client = null;
-    $('login').hidden = false;
-    $('connect').disabled = false;
-    announce(e.message, true);
+    reset(e instanceof TypeError ? 'Не удалось подключиться к Matrix.' : e.message);
   }
 }
 
-$('leave').onclick = () => reset();
+async function withSession(button, action) {
+  const current = client;
+  if (!current?.session || button.disabled) return;
+  button.disabled = true;
+  try { await action(current); }
+  catch (e) { if (!client || client === current) announce(e.message, true); }
+  finally { button.disabled = false; }
+}
+
+$('find').onclick = () => findGames(client);
+$('older').onclick = () => withSession($('older'), current => current.history());
+$('verify').onclick = () => withSession($('verify'), current => current.session.verify());
+$('leave').onclick = () => $('signout').showModal();
+$('stay').onclick = () => $('signout').close();
+$('confirm').onclick = () => withSession($('confirm'), async current => {
+  $('signout').close();
+  await current.session.logout();
+  if (!client || client === current) reset();
+});
 $('solo').onclick = () => mount(null);
-$('auth').onsubmit = e => { e.preventDefault(); login($('token').value.trim()); };
+$('connect').onclick = login;
 $('new').onsubmit = e => { e.preventDefault(); act(null, 'create'); };
 window.addEventListener('hashchange', () => location.reload());
 setInterval(() => { if (!iframe && client) render(); }, 60000);
@@ -218,11 +257,8 @@ setInterval(() => { if (!iframe && client) render(); }, 60000);
 try {
   context = parameters();
   if (context.room) {
-    $('login').hidden = false;
     $('expected').textContent = context.user || context.room;
-    let secret;
-    try { secret = localStorage.getItem(context.key); } catch {}
-    if (secret) login(secret);
+    login();
   } else {
     announce('Для сетевой партии откройте Slopiyoy в комнате Element.');
   }
